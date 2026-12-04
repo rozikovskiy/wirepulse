@@ -2,16 +2,18 @@
 
 # WirePulse
 
-Lightweight HTTP server and handler framework built on top of Python's `socketserver` and `urllib.parse`.
+Lightweight HTTP server and request handler library built on Python's `socketserver` and `urllib.parse`.
 
 ## Features
 
 </div>
 
-- Minimal `BaseHTTPRequestHandler` with automatic parsing of HTTP method, path, query string (`dict[str, list[str]]`), headers, and body (`bytes`).
-- Method routing via method names on your handler class (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`) with automatic `400` and `405` responses.
-- Helper `self.response(code, hint, body, headers)` for building raw HTTP responses with automatic `Content-Length`.
-- Both single-threaded (`HTTPServer`) and multi-threaded (`ThreadingHTTPServer`) server classes.
+- `BaseHTTPRequestHandler` with parsing of HTTP method, path, query string (`dict[str, list[str]]`), protocol version, headers, and body (`bytes`).
+- Method dispatch by uppercase HTTP verb (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`) with automatic `400`, `405`, `413`, and `431` responses.
+- `MutableBaseHTTPRequestHandler` for stateful/mutable handler instances in single-threaded `HTTPServer`.
+- `self.response(code, hint, body, headers)` helper for serializing raw HTTP responses with automatic `Content-Length`.
+- Single-threaded (`HTTPServer`) and multi-threaded (`ThreadingHTTPServer`) server entry points with optional deferred startup (`dontRun`).
+- Built-in request size and count limits (`MAX_*` module constants) with clean HTTP error responses instead of unhandled exceptions or dropped requests.
 
 <div align='center'>
 
@@ -24,16 +26,30 @@ from wirepulse import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Handler(BaseHTTPRequestHandler):
-    def GET(self, path: str, query: dict[str, list[str]], protocol: str, headers: dict[str, str], body: bytes) -> bytes:
+    def GET(
+        self,
+        path: str,
+        query: dict[str, list[str]],
+        protocol: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> bytes:
         name = query.get("name", ["world"])[0]
         return self.response(
             200,
             "OK",
-            f"Hello, {name}! Path: {path}",
+            f"Hello, {name}. Path: {path}",
             {"Content-Type": "text/plain; charset=utf-8"},
         )
 
-    def POST(self, path: str, query: dict[str, list[str]], protocol: str, headers: dict[str, str], body: bytes) -> bytes:
+    def POST(
+        self,
+        path: str,
+        query: dict[str, list[str]],
+        protocol: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> bytes:
         return self.response(
             200,
             "OK",
@@ -50,35 +66,49 @@ if __name__ == "__main__":
 
 ## Handler API
 
-### Methods to implement
+### HTTP Verb Methods
 
 </div>
 
-Define methods named after uppercase HTTP verbs on your subclass of `BaseHTTPRequestHandler`:
+Define methods named after uppercase HTTP verbs on a subclass of `BaseHTTPRequestHandler` or `MutableBaseHTTPRequestHandler`:
 
 ```python
-def GET(self, path, query, protocol, headers, body) -> bytes: ...
+def GET(
+    self,
+    path: str,
+    query: dict[str, list[str]],
+    protocol: str,
+    headers: dict[str, str],
+    body: bytes,
+) -> bytes: ...
 ```
 
-- `path` (`str`): URL path without query string.
+- `path` (`str`): Request path without query string.
 - `query` (`dict[str, list[str]]`): Parsed query parameters from `urllib.parse.parse_qs`.
-- `protocol` (`str`): Request protocol string from the request line (for example, `HTTP/1.1`).
-- `headers` (`dict[str, str]`): Request headers stripped of surrounding whitespace.
-- `body` (`bytes`): Request payload read according to `Content-Length` (or `b""`).
+- `protocol` (`str`): HTTP protocol token from the request line (for example, `HTTP/1.1`).
+- `headers` (`dict[str, str]`): Header map with leading and trailing whitespace stripped.
+- `body` (`bytes`): Request body read according to `Content-Length`, or `b""` when absent.
 
-Return value must be `bytes` — typically produced by `self.response(...)`.
+Each verb method must return `bytes`—typically produced by `self.response(...)`.
 
 ### `self.response(code=200, hint="OK", body=b"", headers=None) -> bytes`
-Formats a complete HTTP response (`self.Protocol` defaults to `"HTTP/1.0"`):
-- Converts `str` bodies using `utf-8` (or attempts `bytes(body)` for other types).
-- Sets `Content-Length` automatically if not already provided in `headers`.
+
+Builds a raw HTTP response using `self.Protocol` (defaults to `"HTTP/1.0"`):
+
+- Encodes `str` bodies as `utf-8` and attempts `bytes(body)` for other non-`bytes` values.
+- Sets `Content-Length` to `len(body)` unless already present in `headers`.
 
 ## Servers
 
-- `HTTPServer(url, port, handler)` — runs `TCPServer` with `serve_forever()` and cleans up with `shutdown()` and `server_close()`.
-- `ThreadingHTTPServer(url, port, handler)` — runs `ThreadingTCPServer` for concurrent requests.
+- `HTTPServer(url, port, handler, dontRun=False)` — wraps `TCPServer` for sequential request handling; accepts a `BaseHTTPRequestHandler` subclass or a `MutableBaseHTTPRequestHandler` instance.
+- `ThreadingHTTPServer(url, port, handler, dontRun=False)` — wraps `ThreadingTCPServer` for concurrent request handling; accepts a `BaseHTTPRequestHandler` subclass.
 
-`url` accepts either a string (such as `"0.0.0.0"` or `"192.168.11.244"`) or a 4-tuple of integers like `(127, 0, 0, 1)`. `port` is clamped to `0..65535`.
+Arguments:
+
+- `url` (`str`): Target host or IP address (for example, `"127.0.0.1"` or `"0.0.0.0"`).
+- `port` (`int`): Target TCP port, clamped to `0..65535`.
+- `handler` (`type[BaseHTTPRequestHandler] | MutableBaseHTTPRequestHandler`): Request handler class or mutable handler instance.
+- `dontRun` (`bool`): If `True`, initializes the server without starting `serve_forever()`.
 
 <div align='center'>
 
@@ -86,15 +116,28 @@ Formats a complete HTTP response (`self.Protocol` defaults to `"HTTP/1.0"`):
 
 </div>
 
-- Built for local testing, prototyping, and lightweight custom servers rather than high-load production traffic.
-- `BaseHTTPServer.__init__` starts `serve_forever()` immediately upon instantiation.
+- Intended for local development, testing, prototyping, and internal tools rather than high-concurrency production workloads.
+- `MutableBaseHTTPRequestHandler` is not supported with `ThreadingHTTPServer` (both subclasses and instances are rejected).
+- When `dontRun` is `False`, initialization enters `serve_forever()` and runs `shutdown()` / `server_close()` on teardown.
+- `MutableBaseHTTPRequestHandler` intentionally skips the base constructor in favor of lazy initialization, which remains a delicate pattern.
+- Client sockets do not configure read/idle timeouts, so slow clients can hold a worker or connection open.
 
 <div align='center'>
 
-## Installing command
-
-`pip install wirepulse`
-or
-`python -m pip install wirepulse`
+## Changelog
 
 </div>
+
+### `0.1.3` (proposed)
+
+#### Fixes
+- Added request size and count limits via `MAX_*` module constants: 8 KB max request line, 8 KB max header line, up to 100 headers, and 10 MB max body.
+- Return `431` for oversized headers, `413` for oversized bodies, and `400` for malformed request lines, headers, or `Content-Length` values (previously these cases could raise exceptions or drop the request silently).
+- Removed `*any` from `MutableBaseHTTPRequestHandler.__init__` (which shadowed the built-in `any`) and documented its lazy-initialization design.
+- Updated `ThreadingHTTPServer` to reject `MutableBaseHTTPRequestHandler` instances in addition to subclasses.
+
+#### Compatibility
+- Public API remains unchanged: `BaseHTTPRequestHandler`, `MutableBaseHTTPRequestHandler`, `HTTPServer`, `ThreadingHTTPServer`, `response()`, `allowedMethods()`, and `dontRun`.
+
+#### Tested
+- Verified locally with `GET` requests including query strings, `405` on unsupported HTTP methods, `431` on oversized headers, `413` on oversized bodies, `400` on invalid `Content-Length`, and `POST` body echo.
