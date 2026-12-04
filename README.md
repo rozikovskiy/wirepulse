@@ -88,3 +88,13 @@ Formats a complete HTTP response (`self.Protocol` defaults to `"HTTP/1.0"`):
 
 - Built for local testing, prototyping, and lightweight custom servers rather than high-load production traffic.
 - `BaseHTTPServer.__init__` starts `serve_forever()` immediately upon instantiation.
+
+<div align='center'>
+
+## Installing command
+
+`pip install wirepulse`
+or
+`python -m pip install wirepulse`
+
+</div>
