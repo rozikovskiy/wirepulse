@@ -1,34 +1,67 @@
 from socketserver import StreamRequestHandler as _brh, TCPServer as _tcpserv, ThreadingTCPServer as _thtcpserv
 from urllib.parse import urlsplit, parse_qs
 
+MAX_REQUEST_LINE = 8 * 1024
+MAX_HEADER_LINE = 8 * 1024
+MAX_HEADER_COUNT = 100
+MAX_BODY_SIZE = 10 * 1024 * 1024
+
+
+class _RequestError(Exception):
+    def __init__(self, code: int, hint: str) -> None:
+        super().__init__(hint)
+        self.code = code
+        self.hint = hint
+
+
 class BaseHTTPRequestHandler(_brh):
     Protocol: str = 'HTTP/1.0'
 
-    def _read_request(self) -> tuple[str, str, dict[str, list[str]], str, dict[str, str], bytes] | None:
+    def _read_line(self, limit: int) -> bytes:
+        line = self.rfile.readline(limit + 1)
+        if len(line) > limit:
+            raise _RequestError(431, 'Request Header Fields Too Large')
+        return line
+
+    def _read_request(self) -> tuple[str, str, dict[str, list[str]], str, dict[str, str], bytes]:
+        first_line = self._read_line(MAX_REQUEST_LINE)
+        if not first_line:
+            raise _RequestError(400, 'Bad Request')
+
         try:
-            first_line = self.rfile.readline()
-            if not first_line:
-                return None
             method, raw_path, protocol = first_line.decode('utf-8').strip().split(' ', 2)
+        except ValueError:
+            raise _RequestError(400, 'Bad Request')
 
-            parsed_url = urlsplit(raw_path)
-            path = parsed_url.path
-            query = parse_qs(parsed_url.query)
+        parsed_url = urlsplit(raw_path)
+        path = parsed_url.path
+        query = parse_qs(parsed_url.query)
 
-            headers: dict[str, str] = {}
-            while True:
-                line = self.rfile.readline()
-                if line in (b'\r\n', b'\n', b''):
-                    break
+        headers: dict[str, str] = {}
+        while True:
+            line = self._read_line(MAX_HEADER_LINE)
+            if line in (b'\r\n', b'\n', b''):
+                break
+            if len(headers) >= MAX_HEADER_COUNT:
+                raise _RequestError(431, 'Request Header Fields Too Large')
+            try:
                 k, v = line.decode('utf-8').split(':', 1)
-                headers[k.strip()] = v.strip()
+            except ValueError:
+                raise _RequestError(400, 'Bad Request')
+            headers[k.strip()] = v.strip()
 
+        try:
             content_length = int(headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length) if content_length > 0 else b''
+        except ValueError:
+            raise _RequestError(400, 'Bad Request')
+        if content_length < 0:
+            raise _RequestError(400, 'Bad Request')
+        if content_length > MAX_BODY_SIZE:
+            raise _RequestError(413, 'Payload Too Large')
 
-            return method, path, query, protocol, headers, body
-        except Exception:
-            return None
+        body = self.rfile.read(content_length) if content_length > 0 else b''
+
+        return method, path, query, protocol, headers, body
 
     def response(
         self,
@@ -46,7 +79,7 @@ class BaseHTTPRequestHandler(_brh):
                 try:
                     body = bytes(body)
                 except Exception as e:
-                    raise ValueError("body must be convertable to bytes.") from e
+                    raise ValueError("body must be convertible to bytes.") from e
 
         res_headers.setdefault('Content-Length', len(body))
 
@@ -58,12 +91,12 @@ class BaseHTTPRequestHandler(_brh):
         return [m for m in ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS') if hasattr(self, m)]
 
     def handle(self) -> None:
-        res = self._read_request()
-        if res is None:
-            self.wfile.write(self.response(400, 'Bad Request', 'Bad Request', {'Connection': 'close'}))
+        try:
+            method, path, query, protocol, headers, body = self._read_request()
+        except _RequestError as e:
+            self.wfile.write(self.response(e.code, e.hint, e.hint, {'Connection': 'close'}))
             return
 
-        method, path, query, protocol, headers, body = res
         if not hasattr(self, method):
             allowed = ", ".join(self.allowedMethods())
             self.wfile.write(
@@ -79,21 +112,41 @@ class BaseHTTPRequestHandler(_brh):
         func = getattr(self, method)
         self.wfile.write(func(path, query, protocol, headers, body))
 
+
+class MutableBaseHTTPRequestHandler(BaseHTTPRequestHandler):
+
+    def __init__(self, *args, **kwargs) -> None:
+        return
+
+    def __call__(self, request, client_address, server):
+        BaseHTTPRequestHandler.__init__(self, request, client_address, server)
+        return self
+
+
 class BaseHTTPServer:
     __slots__ = ('server',)
+
     def __init__(
         self,
         url: str,
         port: int,
         handler: type,
-        serverFunc
+        serverFunc,
+        dontRun: bool = False,
     ) -> None:
         self.server = serverFunc(
             (url, max(0, min(65535, port))),
             handler
         )
-        try: self.server.allow_reuse_address = True
-        except Exception: pass
+        try:
+            self.server.allow_reuse_address = True
+        except Exception:
+            pass
+        if dontRun:
+            return
+        self.run()
+
+    def run(self) -> None:
         try:
             self.server.serve_forever()
         finally:
@@ -103,22 +156,40 @@ class BaseHTTPServer:
 
 class HTTPServer(BaseHTTPServer):
     __slots__ = ()
+
     def __init__(
         self,
         url: str,
         port: int,
-        handler: type
+        handler: type,
+        dontRun: bool = False
     ) -> None:
-        super().__init__(url, port, handler, _tcpserv)
-        
+        super().__init__(url, port, handler, _tcpserv, dontRun)
+
+
 class ThreadingHTTPServer(BaseHTTPServer):
     __slots__ = ()
+
     def __init__(
         self,
         url: str,
         port: int,
-        handler: type
+        handler: type,
+        dontRun: bool = False
     ) -> None:
-        super().__init__(url, port, handler, _thtcpserv)
+        if isinstance(handler, MutableBaseHTTPRequestHandler) or (
+            isinstance(handler, type) and issubclass(handler, MutableBaseHTTPRequestHandler)
+        ):
+            raise ValueError(
+                "MutableBaseHTTPRequestHandler is not supported with ThreadingHTTPServer. "
+                "Use HTTPServer instead."
+            )
+        super().__init__(url, port, handler, _thtcpserv, dontRun)
 
-__all__ = ('HTTPServer','ThreadingHTTPServer', 'BaseHTTPRequestHandler')
+
+__all__ = (
+    'HTTPServer',
+    'ThreadingHTTPServer',
+    'BaseHTTPRequestHandler',
+    'MutableBaseHTTPRequestHandler',
+)
