@@ -5,6 +5,7 @@ MAX_REQUEST_LINE = 8 * 1024
 MAX_HEADER_LINE = 8 * 1024
 MAX_HEADER_COUNT = 100
 MAX_BODY_SIZE = 10 * 1024 * 1024
+ALLOWED_HTTP_METHODS = ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS')
 
 
 class _RequestError(Exception):
@@ -16,9 +17,18 @@ class _RequestError(Exception):
 
 class BaseHTTPRequestHandler(_brh):
     Protocol: str = 'HTTP/1.0'
+    timeout: float | None = 10.0
+
+    def setup(self) -> None:
+        if self.timeout is not None:
+            self.request.settimeout(self.timeout)
+        super().setup()
 
     def _read_line(self, limit: int) -> bytes:
-        line = self.rfile.readline(limit + 1)
+        try:
+            line = self.rfile.readline(limit + 1)
+        except TimeoutError:
+            raise _RequestError(408, 'Request Timeout')
         if len(line) > limit:
             raise _RequestError(431, 'Request Header Fields Too Large')
         return line
@@ -38,6 +48,7 @@ class BaseHTTPRequestHandler(_brh):
         query = parse_qs(parsed_url.query)
 
         headers: dict[str, str] = {}
+        headers_lower: dict[str, str] = {}
         while True:
             line = self._read_line(MAX_HEADER_LINE)
             if line in (b'\r\n', b'\n', b''):
@@ -48,10 +59,13 @@ class BaseHTTPRequestHandler(_brh):
                 k, v = line.decode('utf-8').split(':', 1)
             except ValueError:
                 raise _RequestError(400, 'Bad Request')
-            headers[k.strip()] = v.strip()
+            key_clean = k.strip()
+            val_clean = v.strip()
+            headers[key_clean] = val_clean
+            headers_lower[key_clean.lower()] = val_clean
 
         try:
-            content_length = int(headers.get('Content-Length', 0))
+            content_length = int(headers_lower.get('content-length', 0))
         except ValueError:
             raise _RequestError(400, 'Bad Request')
         if content_length < 0:
@@ -59,7 +73,13 @@ class BaseHTTPRequestHandler(_brh):
         if content_length > MAX_BODY_SIZE:
             raise _RequestError(413, 'Payload Too Large')
 
-        body = self.rfile.read(content_length) if content_length > 0 else b''
+        try:
+            body = self.rfile.read(content_length) if content_length > 0 else b''
+        except TimeoutError:
+            raise _RequestError(408, 'Request Timeout')
+
+        if len(body) < content_length:
+            raise _RequestError(400, 'Bad Request')
 
         return method, path, query, protocol, headers, body
 
@@ -81,14 +101,21 @@ class BaseHTTPRequestHandler(_brh):
                 except Exception as e:
                     raise ValueError("body must be convertible to bytes.") from e
 
-        res_headers.setdefault('Content-Length', len(body))
+        if not any(k.lower() == 'content-length' for k in res_headers):
+            res_headers['Content-Length'] = len(body)
 
-        header_lines = "".join(f"{k}: {v}\r\n" for k, v in res_headers.items())
+        header_lines = ""
+        for k, v in res_headers.items():
+            k_str, v_str = str(k), str(v)
+            if '\r' in k_str or '\n' in k_str or '\r' in v_str or '\n' in v_str:
+                raise ValueError("Header names and values must not contain CR or LF characters.")
+            header_lines += f"{k_str}: {v_str}\r\n"
+
         head = f"{self.Protocol} {code} {hint}\r\n{header_lines}\r\n".encode('utf-8')
         return head + body
 
     def allowedMethods(self) -> list[str]:
-        return [m for m in ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS') if hasattr(self, m)]
+        return [m for m in ALLOWED_HTTP_METHODS if hasattr(self, m)]
 
     def handle(self) -> None:
         try:
@@ -97,7 +124,7 @@ class BaseHTTPRequestHandler(_brh):
             self.wfile.write(self.response(e.code, e.hint, e.hint, {'Connection': 'close'}))
             return
 
-        if not hasattr(self, method):
+        if method not in ALLOWED_HTTP_METHODS or not hasattr(self, method):
             allowed = ", ".join(self.allowedMethods())
             self.wfile.write(
                 self.response(
